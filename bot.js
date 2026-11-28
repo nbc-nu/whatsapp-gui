@@ -13,6 +13,7 @@ let ultimoQr = null;
 let conectado = false;
 let sock = null;
 let menusGlobais = {};
+let ultimoEnvio = 0; // Trava anti-spam para proteger seu celular
 
 async function iniciarWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState('/tmp/sessao_wa');
@@ -45,7 +46,7 @@ async function iniciarWhatsApp() {
 
     sock.ev.on('messages.upsert', async ({ messages }) => {
         const msg = messages[0];
-        if (!msg.message || msg.key.fromMe) return;
+        if (!msg || !msg.message || msg.key.fromMe) return;
 
         const texto = (msg.message.conversation || msg.message.extendedTextMessage?.text || '').trim().toLowerCase();
         if (menusGlobais[texto]) {
@@ -66,16 +67,30 @@ app.get('/qrcode', async (req, res) => {
 app.post('/enviar', async (req, res) => {
     if (!conectado || !sock) return res.status(503).json({ erro: 'Bot desconectado' });
 
+    // Protege seu celular: só permite 1 envio a cada 10 segundos
+    const agora = Date.now();
+    if (agora - ultimoEnvio < 10000) {
+        return res.status(429).json({ erro: 'Aguarde 10 segundos entre envios' });
+    }
+    ultimoEnvio = agora;
+
     const { to, menuId, todosMenus } = req.body;
     try {
         if (todosMenus) menusGlobais = { ...menusGlobais, ...todosMenus };
 
-        const jid = String(to).replace(/\D/g, '') + '@s.whatsapp.net';
         const textoInicial = menusGlobais[String(menuId).toLowerCase()];
         if (!textoInicial) return res.status(400).json({ erro: 'Menu não encontrado' });
 
-        await sock.sendMessage(jid, { text: textoInicial });
-        res.json({ status: 'enviado' });
+        // Corrige o 9º dígito para mandar para outros números sem ficar como rascunho
+        const numeroLimpo = String(to).replace(/\D/g, '');
+        const [resultado] = await sock.onWhatsApp(numeroLimpo);
+
+        if (!resultado || !resultado.exists) {
+            return res.status(404).json({ erro: 'Número não encontrado no WhatsApp' });
+        }
+
+        await sock.sendMessage(resultado.jid, { text: textoInicial });
+        res.json({ status: 'enviado', para: resultado.jid });
     } catch (e) {
         res.status(500).json({ erro: e.message });
     }
